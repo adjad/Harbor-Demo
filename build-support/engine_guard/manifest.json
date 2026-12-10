@@ -1,0 +1,80 @@
+{
+  "version": 2,
+  "id": "harbor-engine-overlay-v2",
+  "upstream_tree_sha256": "f803ea844a9e8d36062c48a3a233cc1dcafa17b30d30998e3a7bc0d9a0f3c694",
+  "patches": [
+    {
+      "path": "omlx/__init__.py",
+      "input_sha256": "eadff6e89f0595552ab86b1f19937f0b20272669caa4a9d0d15771e20460b78a",
+      "output_sha256": "fedaececf9ca24ef893caa6ad9f4f9df85f481c72e326c2023773ef324f06caf",
+      "patch": "__init__.py.patch.json",
+      "patch_sha256": "9ff4b86f37cfe6125b2bcf3c544de19f5864c76613952fa6022be9ac326c5ada"
+    },
+    {
+      "path": "omlx/engine/vlm.py",
+      "input_sha256": "3ae0a7209f6022280bcc34b165ef41281f958ea7ffa1ed72dec257c414004629",
+      "output_sha256": "dd4ee662cc18b941eaa3a0051cb20fae4333cb7e857e0c3c35fd645451498180",
+      "patch": "vlm.py.patch.json",
+      "patch_sha256": "e8cec665f6f32df9d96dd85e4fc890a2bf1d261b596bc42756b55e82d2da5c3e"
+    },
+    {
+      "path": "omlx/engine_pool.py",
+      "input_sha256": "008930d37247c705eafc31fd4f76fc5db2173717683de86daff9928885163e65",
+      "output_sha256": "37d4de95222d552279c79699d5712cf9adcc00f3f712c35219daef1154b41c7e",
+      "patch": "engine_pool.py.patch.json",
+      "patch_sha256": "1a57f02c3a20c118237f83b2f19607c9396e65234d478d9b16e05a76d7afb15a"
+    },
+    {
+      "path": "omlx/patches/gemma4_verify_attention.py",
+      "input_sha256": "ad4a99baa3c5230ed54cc161feac51144494c04c3910717a68354a1f34dc5ae9",
+      "output_sha256": "c5a36c8f8e0a3f7af7c98d93ba04b98db3972c9c3b25cad113a532edad910cd2",
+      "patch": "gemma4_verify_attention.py.patch.json",
+      "patch_sha256": "6b87b27ea7a38b47a9c3974896e4b3ce2576513531e681a676ed3430593eda8e"
+    },
+    {
+      "path": "omlx/patches/gemma4_verify_kernel.py",
+      "input_sha256": "b73cd736b5de722ce5352b3a1e9f8566c6d2889e99a32e4e965dd8ad90e87d35",
+      "output_sha256": "8eb70826ccfe13b147b1f4d897c4773d6661d8d793afce224f7ee43c449c566d",
+      "patch": "gemma4_verify_kernel.py.patch.json",
+      "patch_sha256": "c8391f214faabbaf28c311746d1e25af94843e0a64b2928f2b1e296255553a6e"
+    },
+    {
+      "path": "omlx/patches/mlx_lm_mtp/batch_generator.py",
+      "input_sha256": "897a10032c97600a749bb31c7e32e231fdeb0a3752b14beceb34d48c6130a5f4",
+      "output_sha256": "9da400a3ee550787e41b2b3a6b697833d2505b3548b377dd7424adcdabf909e5",
+      "patch": "batch_generator.py.patch.json",
+      "patch_sha256": "184181741e66f772e69960aadde3dc767946f15d8d93c5032cb77189f85599f2"
+    },
+    {
+      "path": "omlx/process_memory_enforcer.py",
+      "input_sha256": "7c20c6125ab11e2886f2ddfb794f8f11e83704531630238d490b54c19e9cc38c",
+      "output_sha256": "e841b52c1f9845c76a73fca2c1f77aa06f7195ceaa80fd100c2b1730063f9f47",
+      "patch": "process_memory_enforcer.py.patch.json",
+      "patch_sha256": "f7fe1cd6c549cb37400f09e40b3d693d293d3a3bdf557f3fda34bed02db14e89"
+    },
+    {
+      "path": "omlx/server.py",
+      "input_sha256": "9c235a1e5945b25e3504c12f00e67779b54329fe0f0778fb0f05ea7af56949ad",
+      "output_sha256": "c720135d768b8d305b93d697250e5e2a755064d943f5270973f8d9888894dcc8",
+      "patch": "server.py.patch.json",
+      "patch_sha256": "75194de7e485ae3db9095f316581d6be7fc9490620954ace452089df9f89ab1e"
+    }
+  ],
+  "additions": [
+    {
+      "path": "omlx/harbor_guard.py",
+      "source": "proof.py",
+      "sha256": "897f78bdb48218ba8236ef3c55bb35c9b95675c0f19b84c86da20ec247ec5d82"
+    },
+    {
+      "path": "omlx/harbor_encoders.py",
+      "source": "encoders.py",
+      "sha256": "bd3f1c63b6fae349b901279e8f50d6c9717755f9805712a6cf90f203af33fd61"
+    },
+    {
+      "path": "omlx/harbor_kernel_guard.py",
+      "source": "kernel_guard.py",
+      "sha256": "70f69c2432a2660484b3830bb814507ec1a0427d13a8def7a8d31299b5f759ce"
+    }
+  ]
+}

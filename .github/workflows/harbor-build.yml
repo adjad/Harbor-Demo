@@ -1,0 +1,652 @@
+name: Harbor build
+
+on:
+  pull_request:
+  push:
+    # Feature branches are verified by pull_request. Adding more branch patterns here runs
+    # this expensive required check twice for the same pull-request head.
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Sign, notarize and publish this version tag (requires release environment approval)'
+        type: boolean
+        default: false
+      publish_ad_hoc:
+        description: 'Publish the verified ad-hoc ZIP for this version tag (no Apple credentials)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-build-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Pull requests take the fast path: two isolated macOS jobs run in parallel on
+  # the same exact head, and the required "Verified macOS artifact" check below
+  # passes only when both pass for that head. Neither job hands files to the
+  # other; each checks out and bootstraps independently.
+  # Every upload in the PR jobs, and the diagnostics in full, only keeps copies
+  # for people to download: continue-on-error, so a full artifact quota can't
+  # turn a gate that passed red. In full, the candidate, mini and ACL report
+  # uploads stay strict: they are the retained evidence for main and tags
+  # (releases still rebuild from source).
+  preview:
+    name: Preview build (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    outputs:
+      sha: ${{ steps.candidate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        id: candidate
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Validate committed dependency locks before bootstrap
+        run: python3 -B -c 'import sys; sys.path.insert(0, "build-support"); import pipeline; pipeline.check_locks()'
+      # Only dependency download caches; never cache credentials, generated app,
+      # runtime installations, test state or Swift executables.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .harbor-build/uv-cache
+          key: harbor-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-support/toolchain.json', 'build-support/*.lock') }}
+      - name: Qualify isolated signed ACL replacement on disposable macOS
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 build-support/isolated_acl_fixture.py --ephemeral-macos --expected-sha "$CANDIDATE_SHA" --output .harbor-build/run-acl-fixture
+      - name: Upload isolated ACL qualification report
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-acl-qualification-${{ github.event.pull_request.head.sha || github.sha }}
+          path: .harbor-build/run-acl-fixture/qualification.json
+          if-no-files-found: error
+          retention-days: 3
+      # Same Swift build, assembly, structure/native validation, ad-hoc signing
+      # and relocated-backend smoke as `all`. Simulation QA runs in its own job;
+      # the artifact is marked preview and every release command refuses it.
+      - name: Build, sign and smoke-test preview from source
+        # The only secret in this job: the built-in Google OAuth client, read
+        # once by the build driver and written into the bundle (never logged).
+        # Empty for fork pull requests, which then build without one.
+        env:
+          HARBOR_GOOGLE_OAUTH_CLIENT: ${{ secrets.HARBOR_GOOGLE_OAUTH_CLIENT }}
+        run: ./scripts/harbor-build preview --strict-toolchain --fetch-engine --output dist/preview
+      # The engine's packages come whole from the pinned oMLX release and are in no lock file, so
+      # they are checked here, in the built app. Informational on pull requests (an OSV outage or a
+      # new advisory must not block unrelated work); "Full verified artifact" enforces it.
+      - name: Report known vulnerabilities in the preview's Python packages
+        continue-on-error: true
+        run: python3 -I -B build-support/osv_scan.py --bundle dist/preview/Harbor.app
+      - name: Verify synthetic publisher signatures and provisioning transactions
+        run: |
+          .harbor-build/test-env/bin/python -m venv "$RUNNER_TEMP/harbor-provisioning-tests"
+          "$RUNNER_TEMP/harbor-provisioning-tests"/bin/python -m pip install --require-hashes --only-binary=:all: -r build-support/requirements-test.lock
+          "$RUNNER_TEMP/harbor-provisioning-tests"/bin/python -m pytest -q tests/test_artifact_signature.py tests/test_node_prep.py tests/test_arrival_completion.py tests/test_local_auth_completion.py tests/test_credential_recovery_completion.py tests/test_primary_runtime_completion.py
+      - name: Build and verify exact-candidate offline mini artifact
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 build-support/mini_artifact.py --source-sha "$CANDIDATE_SHA" --output dist/mini
+      - name: Upload verified mini artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-mini-${{ github.event.pull_request.head.sha || github.sha }}
+          path: dist/mini/*
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload preview build
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-preview-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/preview/*.zip
+            dist/preview/*.json
+            dist/preview/*.md
+            dist/preview/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload preview diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-preview-diagnostics-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            .harbor-build/run-*/*.log
+            .harbor-build/run-*/*.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 7
+
+  # The engine's custom Metal kernels on a real (virtualized) Apple GPU. The
+  # macos-15 runners above cannot import the engine's MLX (it needs macOS 26.2),
+  # so this job has its own runner. It executes the pinned, signature-checked
+  # oMLX's Python against a temporary copy of its `omlx` package with the Harbor
+  # overlay applied; it loads no model, holds no secret and uploads only a
+  # report. It reports the runner GPU's real threadgroup limits, then repeats
+  # the checks as if every pipeline allowed 448 threads (what an M1 Pro
+  # reported), and runs Gemma-Wisp's own verify kernels with MLX's architecture
+  # forced to M1, M2, M3 and M4 (the runner's paravirtual GPU names no Apple
+  # generation, so the chip-gated M1 kernels would otherwise never run here).
+  # "Verified macOS artifact" requires this job to pass when the pull request
+  # changes the engine overlay or its pins (see `required` below); then a
+  # runner without a Metal device (exit 3) fails it. For any other pull
+  # request a missing Metal device is a warning.
+  engine-gpu:
+    name: Engine Metal threadgroup check (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      sha: ${{ steps.scope.outputs.sha }}
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether this pull request requires the check
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+          # Fails closed: if the changed files cannot be listed, the check is required.
+          required=true
+          if changed="$(git diff --name-only "$BASE_SHA...$CANDIDATE_SHA")"; then
+            required=false
+            while IFS= read -r path; do
+              case "$path" in
+                build-support/engine_guard/*|build-support/engine*.json|build-support/engine*.py|scripts/engine_kernel_cap_check.py)
+                  required=true
+                  echo "engine change: $path" ;;
+              esac
+            done <<< "$changed"
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+          echo "This pull request requires the engine GPU check: $required"
+      - name: Record the runner's hardware
+        run: |
+          sw_vers
+          # A runner image can move to other hardware under the same label.
+          sysctl -n machdep.cpu.brand_string hw.model hw.memsize || true
+      # The pinned oMLX release only; size and SHA-256 are rechecked on every use.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .harbor-build/engine-cache/*.dmg
+          key: harbor-engine-source-${{ hashFiles('build-support/engine-source.json') }}
+      - name: Check Metal threadgroup handling on this runner's GPU
+        env:
+          REQUIRED: ${{ steps.scope.outputs.required }}
+        run: |
+          status=0
+          python3 -B scripts/engine_kernel_cap_check.py --fetch --json engine-gpu-report.json || status=$?
+          if [ "$status" = 3 ]; then
+            if [ "$REQUIRED" != "false" ]; then
+              echo "::error::This runner exposes no usable Metal device, and this pull request changes the engine overlay or its pins; the engine threadgroup check must run."
+              exit 1
+            fi
+            echo "::warning::This runner exposes no usable Metal device; the engine threadgroup check did not run."
+            exit 0
+          fi
+          exit "$status"
+      - name: Upload engine GPU report
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-engine-gpu-${{ github.event.pull_request.head.sha || github.sha }}
+          path: engine-gpu-report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ML-DSA-65 needs CryptoKit from the macOS 26 SDK and OS, which the macos-15 /
+  # Xcode 16.4 jobs above lack (there the ML-DSA cases skip and only the legacy
+  # RSA schema runs). This job signs and verifies with ML-DSA-65 using synthetic
+  # keys and only the system Python (no package installs), and fails when the
+  # ML-DSA path is missing.
+  # See docs/post-quantum-crypto.md.
+  pq-signatures:
+    name: Post-quantum signatures and encrypted vault (macOS 26)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check ML-DSA-65 publisher signatures with synthetic keys
+        run: |
+          sw_vers
+          /usr/bin/swiftc --version
+          /usr/bin/python3 -I -B scripts/pq_signature_check.py
+      # Real AES-256 hdiutil images in a scratch folder, synthetic files, a stand-in key
+      # store: never the Keychain. Simulation QA's sandbox can't attach disk images.
+      - name: Check the encrypted vault against real disk images
+        run: ./scripts/test_vault_contract.sh
+
+  simulation-qa:
+    name: Simulation QA (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    outputs:
+      sha: ${{ steps.candidate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        id: candidate
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Validate committed dependency locks before bootstrap
+        run: python3 -B -c 'import sys; sys.path.insert(0, "build-support"); import pipeline; pipeline.check_locks()'
+      # Only dependency download caches; never cache credentials, generated app,
+      # runtime installations, test state or Swift executables.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .harbor-build/uv-cache
+          key: harbor-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-support/toolchain.json', 'build-support/*.lock') }}
+      # The same simulation_tests stage `all` runs: sandbox contracts, native
+      # peer, browser bridge and benchmark contract gates, then the sandboxed
+      # full Simulation QA profile with one gate process per runner CPU.
+      - name: Run sandboxed Simulation QA and contract gates
+        run: ./scripts/harbor-build test --strict-toolchain
+      - name: Upload Simulation QA diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-qa-diagnostics-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            .harbor-build/run-*/*.log
+            .harbor-build/run-*/*.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 7
+
+  # Every push to a branch (main): the same Swift build, assembly, native validation,
+  # ad-hoc signing and relocated-backend smoke as `all`, without Simulation QA, the
+  # peer gates, benchmark contracts or distribution evidence. It exposes no secrets
+  # (the built-in Google sign-in client is simply not bundled), and the result is a
+  # preview that every release command refuses. v* tags and manual dispatch run `full`.
+  push-build:
+    name: Preview build (push)
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    outputs:
+      sha: ${{ steps.candidate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        id: candidate
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Validate committed dependency locks before bootstrap
+        run: python3 -B -c 'import sys; sys.path.insert(0, "build-support"); import pipeline; pipeline.check_locks()'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .harbor-build/uv-cache
+          key: harbor-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-support/toolchain.json', 'build-support/*.lock') }}
+      - name: Build, sign and smoke-test preview from source
+        run: ./scripts/harbor-build preview --strict-toolchain --fetch-engine --output dist/preview
+      - name: Verify synthetic publisher signatures and provisioning transactions
+        run: |
+          .harbor-build/test-env/bin/python -m venv "$RUNNER_TEMP/harbor-provisioning-tests"
+          "$RUNNER_TEMP/harbor-provisioning-tests"/bin/python -m pip install --require-hashes --only-binary=:all: -r build-support/requirements-test.lock
+          "$RUNNER_TEMP/harbor-provisioning-tests"/bin/python -m pytest -q tests/test_artifact_signature.py tests/test_node_prep.py tests/test_arrival_completion.py tests/test_local_auth_completion.py tests/test_credential_recovery_completion.py tests/test_primary_runtime_completion.py
+      - name: Upload preview diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-push-diagnostics-${{ github.sha }}
+          path: |
+            .harbor-build/run-*/*.log
+            .harbor-build/run-*/*.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 7
+
+  full:
+    name: Full verified artifact
+    # v* tags and manual dispatch only: every gate, unchanged, plus distribution
+    # evidence. Releases rebuild from source after this passes. Pushes to main run
+    # the lighter push-build job instead.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate committed dependency locks before bootstrap
+        run: python3 -B -c 'import sys; sys.path.insert(0, "build-support"); import pipeline; pipeline.check_locks()'
+      # Only dependency download caches; never cache credentials, generated app,
+      # runtime installations, test state or Swift executables.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'workflow_dispatch' || !inputs.publish
+        with:
+          path: .harbor-build/uv-cache
+          key: harbor-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-support/toolchain.json', 'build-support/*.lock') }}
+      - name: Qualify isolated signed ACL replacement on disposable macOS
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 build-support/isolated_acl_fixture.py --ephemeral-macos --expected-sha "$CANDIDATE_SHA" --output .harbor-build/run-acl-fixture
+      - name: Upload isolated ACL qualification report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-acl-qualification-${{ github.event.pull_request.head.sha || github.sha }}
+          path: .harbor-build/run-acl-fixture/qualification.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build and verify from source
+        env:
+          HARBOR_GOOGLE_OAUTH_CLIENT: ${{ secrets.HARBOR_GOOGLE_OAUTH_CLIENT }}
+        run: ./scripts/harbor-build all --strict-toolchain --fetch-engine --output dist/candidate
+      # Fails on any HIGH or CRITICAL advisory in the service runtime or the bundled engine that
+      # build-support/osv-allowlist.json does not excuse with a reason and a review date. Both
+      # release jobs need this job, so no release ships past it.
+      - name: Check the candidate's Python packages for known vulnerabilities
+        run: python3 -I -B build-support/osv_scan.py --bundle dist/candidate/Harbor.app
+      - name: Verify synthetic publisher signatures and provisioning transactions
+        run: |
+          .harbor-build/test-env/bin/python -m venv "$RUNNER_TEMP/harbor-provisioning-tests"
+          "$RUNNER_TEMP/harbor-provisioning-tests"/bin/python -m pip install --require-hashes --only-binary=:all: -r build-support/requirements-test.lock
+          "$RUNNER_TEMP/harbor-provisioning-tests"/bin/python -m pytest -q tests/test_artifact_signature.py tests/test_node_prep.py tests/test_arrival_completion.py tests/test_local_auth_completion.py tests/test_credential_recovery_completion.py tests/test_primary_runtime_completion.py
+      - name: Build and verify exact-candidate offline mini artifact
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 build-support/mini_artifact.py --source-sha "$CANDIDATE_SHA" --output dist/mini
+      - name: Upload verified mini artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-mini-${{ github.event.pull_request.head.sha || github.sha }}
+          path: dist/mini/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload verified candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/candidate/*.zip
+            dist/candidate/*.json
+            dist/candidate/*.md
+            dist/candidate/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-diagnostics-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            .harbor-build/run-*/*.log
+            .harbor-build/run-*/*.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 7
+
+  # Required check. Stable name for branch protection; it holds no credentials
+  # and runs nothing from the candidate, it only binds the gate results.
+  verify:
+    name: Verified macOS artifact
+    needs: [preview, simulation-qa, push-build, full, engine-gpu]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every gate for this event on the exact candidate
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PREVIEW_RESULT: ${{ needs.preview.result }}
+          PREVIEW_SHA: ${{ needs.preview.outputs.sha }}
+          QA_RESULT: ${{ needs.simulation-qa.result }}
+          QA_SHA: ${{ needs.simulation-qa.outputs.sha }}
+          PUSH_RESULT: ${{ needs.push-build.result }}
+          PUSH_SHA: ${{ needs.push-build.outputs.sha }}
+          FULL_RESULT: ${{ needs.full.result }}
+          ENGINE_GPU_RESULT: ${{ needs.engine-gpu.result }}
+          ENGINE_GPU_SHA: ${{ needs.engine-gpu.outputs.sha }}
+          ENGINE_GPU_REQUIRED: ${{ needs.engine-gpu.outputs.required }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            echo "preview=$PREVIEW_RESULT ($PREVIEW_SHA) simulation-qa=$QA_RESULT ($QA_SHA) candidate=$CANDIDATE_SHA"
+            for gate in "$PREVIEW_RESULT@$PREVIEW_SHA" "$QA_RESULT@$QA_SHA"; do
+              if [ "$gate" != "success@$CANDIDATE_SHA" ]; then
+                echo "::error::Preview build and Simulation QA must both pass on $CANDIDATE_SHA"
+                exit 1
+              fi
+            done
+            # Engine overlay or pin changes also need the GPU check. An unknown
+            # scope (the job failed before deciding) counts as required.
+            echo "engine-gpu=$ENGINE_GPU_RESULT ($ENGINE_GPU_SHA) required=${ENGINE_GPU_REQUIRED:-unknown}"
+            if [ "$ENGINE_GPU_REQUIRED" != "false" ] && [ "$ENGINE_GPU_RESULT@$ENGINE_GPU_SHA" != "success@$CANDIDATE_SHA" ]; then
+              echo "::error::This pull request changes the engine overlay or its pins: the engine Metal check must pass on $CANDIDATE_SHA"
+              exit 1
+            fi
+          elif [ "$EVENT" = "push" ] && [ "${REF_TYPE}" != "tag" ]; then
+            echo "push-build=$PUSH_RESULT ($PUSH_SHA) candidate=$CANDIDATE_SHA"
+            if [ "$PUSH_RESULT@$PUSH_SHA" != "success@$CANDIDATE_SHA" ]; then
+              echo "::error::Preview build (push) must pass on $CANDIDATE_SHA"
+              exit 1
+            fi
+          else
+            echo "full=$FULL_RESULT candidate=$CANDIDATE_SHA"
+            if [ "$FULL_RESULT" != "success" ]; then
+              echo "::error::Full verified artifact must pass on $CANDIDATE_SHA"
+              exit 1
+            fi
+          fi
+
+  release:
+    name: Approved signed release
+    needs: full
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+      # Build provenance for the published ZIP (actions/attest): a GitHub OIDC token to sign it
+      # and permission to store the attestation. Nothing else.
+      id-token: write
+      attestations: write
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      # release() starts the engine on the signed app, and the engine needs macOS 26.2 or
+      # later (docs/build-release.md). Stop here, before the rebuild or any secret, on an
+      # older runner instead of failing after a full rebuild.
+      - name: Require macOS 26.2 or later for the engine smoke
+        run: |
+          version="$(sw_vers -productVersion)"
+          IFS=. read -r major minor _ <<< "$version"
+          minor="${minor:-0}"
+          case "${major}:${minor}" in
+            :*|*[!0-9:]*) major=0; minor=0 ;;
+          esac
+          if [ "$major" -lt 26 ] || { [ "$major" -eq 26 ] && [ "$minor" -lt 2 ]; }; then
+            echo "::error::This runner has macOS ${version}, but a signed release starts the engine on the signed app and the engine needs macOS 26.2 or later; run this job on a macOS 26.2 host with Xcode 16.4 (see docs/build-release.md)."
+            exit 1
+          fi
+      # GitHub creates a missing environment with no protection and runs the job at
+      # once. This fails the job before any build or credential step unless the
+      # environment really names reviewers.
+      - name: Require reviewers on the release environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ENVIRONMENT: release
+        run: |
+          reviewers="$(gh api "repos/${GITHUB_REPOSITORY}/environments/${RELEASE_ENVIRONMENT}" --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length')"
+          if ! [ "$reviewers" -ge 1 ] 2>/dev/null; then
+            echo "::error::The ${RELEASE_ENVIRONMENT} environment has no required reviewers. Add them in repository Settings > Environments, then run this again."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Rebuild without an untrusted artifact handoff or restored dependency cache.
+      # Credentials are exposed only to the explicit external release step.
+      - name: Rebuild approved source with strict validation
+        env:
+          HARBOR_GOOGLE_OAUTH_CLIENT: ${{ secrets.HARBOR_GOOGLE_OAUTH_CLIENT }}
+        run: ./scripts/harbor-build all --strict-toolchain --fetch-engine --output dist/candidate
+      - name: Sign, notarize, verify and publish
+        env:
+          HARBOR_RELEASE_APPROVED: 'true'
+          HARBOR_SIGNING_P12_BASE64: ${{ secrets.HARBOR_SIGNING_P12_BASE64 }}
+          HARBOR_SIGNING_P12_PASSWORD: ${{ secrets.HARBOR_SIGNING_P12_PASSWORD }}
+          HARBOR_SIGNING_IDENTITY: ${{ secrets.HARBOR_SIGNING_IDENTITY }}
+          HARBOR_APPLE_API_KEY_BASE64: ${{ secrets.HARBOR_APPLE_API_KEY_BASE64 }}
+          HARBOR_APPLE_KEY_ID: ${{ secrets.HARBOR_APPLE_KEY_ID }}
+          HARBOR_APPLE_ISSUER_ID: ${{ secrets.HARBOR_APPLE_ISSUER_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/harbor-build release --output dist/candidate
+      # The notarized ZIP is made and published inside the step above, so it is attested right
+      # after. Anyone can check a download with `gh attestation verify <zip> -R adjad/Harbor`.
+      - name: Attest the published app ZIP
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/candidate-signed/*.zip
+      - name: Upload release receipts and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-release-receipts-${{ github.sha }}
+          path: |
+            .harbor-build/run-*/*.log
+            .harbor-build/run-*/*.json
+            dist/candidate-signed/*.json
+            dist/candidate-signed/SHA256SUMS
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 30
+
+  publish-ad-hoc-release:
+    name: Publish verified ad-hoc release
+    needs: full
+    # This is deliberately opt-in and tag-only. It is mutually exclusive with
+    # the protected Developer ID/notarization path above, which creates its own
+    # signed release and must never be overwritten by an ad-hoc artifact.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_ad_hoc && !inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 60
+    # A public release waits for the reviewers this environment names (repository
+    # Settings > Environments). The first step refuses to publish when it names none.
+    environment: release-ad-hoc
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    permissions:
+      contents: write
+      actions: read
+      # Build provenance for the published ZIP (actions/attest): a GitHub OIDC token to sign it
+      # and permission to store the attestation. Nothing else.
+      id-token: write
+      attestations: write
+    steps:
+      # GitHub creates a missing environment with no protection and runs the job at
+      # once. This fails the job before any build or credential step unless the
+      # environment really names reviewers.
+      - name: Require reviewers on the release-ad-hoc environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ENVIRONMENT: release-ad-hoc
+        run: |
+          reviewers="$(gh api "repos/${GITHUB_REPOSITORY}/environments/${RELEASE_ENVIRONMENT}" --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length')"
+          if ! [ "$reviewers" -ge 1 ] 2>/dev/null; then
+            echo "::error::The ${RELEASE_ENVIRONMENT} environment has no required reviewers. Add them in repository Settings > Environments, then run this again."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Rebuild and verify the exact tagged source with no artifact handoff or cache.
+      - name: Rebuild ad-hoc source with strict validation
+        env:
+          HARBOR_GOOGLE_OAUTH_CLIENT: ${{ secrets.HARBOR_GOOGLE_OAUTH_CLIENT }}
+        run: ./scripts/harbor-build all --strict-toolchain --fetch-engine --output dist/candidate
+      # Attested before publication: release-ad-hoc uploads these exact bytes (renamed), and the
+      # release notes tell people to check them with `gh attestation verify`.
+      - name: Attest the app ZIP before it is published
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/candidate/*.zip
+      - name: Publish verified ad-hoc assets
+        env:
+          HARBOR_AD_HOC_RELEASE_APPROVED: 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/harbor-build release-ad-hoc --output dist/candidate
+      - name: Upload ad-hoc publication diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harbor-ad-hoc-release-diagnostics-${{ github.sha }}
+          path: |
+            .harbor-build/run-*/*.log
+            .harbor-build/run-*/*.json
+            dist/candidate/SHA256SUMS
+            dist/candidate/provenance.json
+            dist/candidate/bundle-manifest.json
+            dist/candidate/dependencies.json
+            dist/candidate/simulation-qa.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14

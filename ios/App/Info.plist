@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleDisplayName</key><string>Harbor</string>
+<key>CFBundleIconName</key><string>AppIcon</string>
+<key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>Harbor</string>
+<key>NSHumanReadableCopyright</key><string>Copyright © 2026 Adi Jain. Apache License 2.0.</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+<key>CFBundleURLTypes</key><array><dict>
+  <key>CFBundleURLName</key><string>app.harbor.iphone.pairing</string>
+  <key>CFBundleURLSchemes</key><array><string>harbor-pair</string></array>
+</dict></array>
+<key>LSRequiresIPhoneOS</key><true/>
+<!-- Only OS-provided HTTPS and CryptoKit hashing/HMAC; see docs/export-compliance.md. -->
+<key>ITSAppUsesNonExemptEncryption</key><false/>
+<key>UILaunchScreen</key><dict/>
+<key>UIUserInterfaceStyle</key><string>Dark</string>
+<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+<key>NSAppTransportSecurity</key><dict>
+  <!-- The paired Mac's gateway speaks plain HTTP inside Tailscale's WireGuard tunnel. Pairing accepts
+       only *.ts.net MagicDNS names and 100.64.0.0/10 addresses (Pairing.swift), and the token is sent
+       only after the Mac proves it holds it. iOS 17 ATS refuses plain IP addresses unless local
+       networking is allowed, which the 100.x fallback needs. See docs/app-store.md. -->
+  <key>NSAllowsLocalNetworking</key><true/>
+  <key>NSExceptionDomains</key><dict>
+    <key>ts.net</key><dict>
+      <key>NSIncludesSubdomains</key><true/>
+      <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+    </dict>
+  </dict>
+</dict>
+<key>NSCameraUsageDescription</key><string>Harbor uses the camera only to scan the pairing code shown on your Mac.</string>
+</dict></plist>
